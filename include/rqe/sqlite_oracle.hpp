@@ -108,19 +108,30 @@ inline void bind_i64(sqlite3_stmt* stmt, int index, Value v) {
   sqlite3_finalize(insert_right);
   db.exec("COMMIT;");
 
-  // Mirror plan: optional left filter on payload, equijoin on id, project l_id,l_payload,r_id,r_payload.
+  // Mirror plan: optional payload filters on each side, equijoin on id,
+  // project l_id,l_payload,r_id,r_payload. Filters are independent SQL predicates.
   std::string sql =
       "SELECT l.id AS l_id, l.payload AS l_payload, r.id AS r_id, r.payload AS r_payload "
       "FROM left_t AS l INNER JOIN right_t AS r ON l.id = r.id";
   std::vector<Value> params;
-  if (plan.left_filter) {
-    if (plan.left_filter->column != "payload") {
-      throw ValidationError("sqlite oracle supports left filter on payload only");
+  auto append_payload_filter = [&](const FilterPred& pred, const char* alias, const char* side) {
+    if (pred.column != "payload") {
+      throw ValidationError(std::string("sqlite oracle supports ") + side +
+                            " filter on payload only");
     }
-    sql += " WHERE l.payload ";
-    sql += to_string(plan.left_filter->op);
-    sql += " ?1";
-    params.push_back(plan.left_filter->literal);
+    sql += params.empty() ? " WHERE " : " AND ";
+    sql += alias;
+    sql += ".payload ";
+    sql += to_string(pred.op);
+    sql += " ?";
+    sql += std::to_string(params.size() + 1);
+    params.push_back(pred.literal);
+  };
+  if (plan.left_filter) {
+    append_payload_filter(*plan.left_filter, "l", "left");
+  }
+  if (plan.right_filter) {
+    append_payload_filter(*plan.right_filter, "r", "right");
   }
   sql += ";";
 

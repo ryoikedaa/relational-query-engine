@@ -41,6 +41,20 @@ void print_scenario(const ScenarioResult& r) {
   std::cout << '\n';
 }
 
+ScenarioResult check_expected(const std::string& name, const std::string& algo,
+                              const rqe::Table& expected, const rqe::Table& got) {
+  ScenarioResult r;
+  r.name = name;
+  r.algo = algo;
+  const rqe::MultisetDiff diff = rqe::compare_tables(expected, got);
+  r.ok = diff.equal;
+  r.output_rows = got.num_rows();
+  if (!r.ok) {
+    r.detail = diff.message;
+  }
+  return r;
+}
+
 ScenarioResult check_plan(const std::string& name, rqe::QueryPlan plan, rqe::JoinAlgorithm algo) {
   plan.algorithm = algo;
   ScenarioResult r;
@@ -160,6 +174,56 @@ std::vector<ScenarioResult> run_targeted() {
     plan.left_filter = rqe::FilterPred{"payload", rqe::CompareOp::Lt, 1000};
     plan.project_columns = {"l_id", "l_payload", "r_id", "r_payload"};
     both("edge_filter_all", plan);
+  }
+
+  // Right-side filter: engine keeps matching right rows; oracle must apply the same predicate.
+  {
+    rqe::QueryPlan plan;
+    plan.left = rqe::Table(rqe::Schema({"id", "payload"}), {rqe::Row{1, 10}, rqe::Row{2, 20}});
+    plan.right =
+        rqe::Table(rqe::Schema({"id", "payload"}), {rqe::Row{1, 5}, rqe::Row{1, 50}, rqe::Row{2, 7}});
+    plan.right_filter = rqe::FilterPred{"payload", rqe::CompareOp::Ge, 10};
+    plan.project_columns = {"l_id", "l_payload", "r_id", "r_payload"};
+    both("edge_right_filter", plan);
+  }
+  {
+    // Distinguishes a missing left predicate, which would also emit (1, 10, 1, 50),
+    // from a missing right predicate, which would also emit (2, 20, 2, 7).
+    rqe::QueryPlan plan;
+    plan.left = rqe::Table(rqe::Schema({"id", "payload"}), {rqe::Row{1, 10}, rqe::Row{2, 20}});
+    plan.right = rqe::Table(rqe::Schema({"id", "payload"}),
+                            {rqe::Row{1, 5}, rqe::Row{1, 50}, rqe::Row{2, 7}, rqe::Row{2, 40}});
+    plan.left_filter = rqe::FilterPred{"payload", rqe::CompareOp::Ge, 15};
+    plan.right_filter = rqe::FilterPred{"payload", rqe::CompareOp::Ge, 10};
+    plan.project_columns = {"l_id", "l_payload", "r_id", "r_payload"};
+    const rqe::Table expected(rqe::Schema({"l_id", "l_payload", "r_id", "r_payload"}),
+                              {rqe::Row{2, 20, 2, 40}});
+    try {
+      out.push_back(check_expected("edge_both_side_filters", "sqlite", expected,
+                                   rqe::sqlite_execute_reference(plan)));
+    } catch (const std::exception& ex) {
+      ScenarioResult r;
+      r.name = "edge_both_side_filters";
+      r.algo = "sqlite";
+      r.ok = false;
+      r.detail = ex.what();
+      out.push_back(std::move(r));
+    }
+    for (rqe::JoinAlgorithm algo : {rqe::JoinAlgorithm::NestedLoop, rqe::JoinAlgorithm::Hash}) {
+      plan.algorithm = algo;
+      try {
+        out.push_back(check_expected("edge_both_side_filters", rqe::to_string(algo), expected,
+                                     rqe::execute(plan)));
+      } catch (const std::exception& ex) {
+        ScenarioResult r;
+        r.name = "edge_both_side_filters";
+        r.algo = rqe::to_string(algo);
+        r.ok = false;
+        r.detail = ex.what();
+        out.push_back(std::move(r));
+      }
+    }
+    both("edge_both_side_filters", plan);
   }
 
   // Hand-written exact expected rows/multiplicities
